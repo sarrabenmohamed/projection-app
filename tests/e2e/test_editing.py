@@ -244,3 +244,24 @@ def test_selected_translations_follow_added_languages_and_can_be_unselected(edit
     page.locator(".actions-menu-btn").first.click()
     page.locator(".actions-menu-line", has_text="Select translations").first.click()
     assert editor.selection == []
+
+
+def test_fine_tuning_folds_an_added_language_into_the_network(editor):
+    editor.js(
+        "() => { document.getElementById('net-hidden').value = '8'; document.getElementById('net-steps').value = 60;"
+        " document.getElementById('net-finetune-steps').value = 40; }"
+    )
+    editor.page.select_option("#method-select", "parametric-umap")
+    editor.wait_for_status("parametric-umap")
+    editor.settle()
+    update_to(editor, BASE + ["spa_Latn"])
+    editor.wait_for_status("48 points")
+    editor.settle()
+    assert editor.js("__app.points.filter(p => p.overlaid).length") == SENTENCES
+    assert "Fine-tune" in editor.page.inner_text("#overlay-note")
+
+    editor.page.evaluate("document.getElementById('finetune-button').click()")
+    editor.page.wait_for_function("__app.points.every(p => !p.overlaid)")
+    editor.settle()
+    assert "Fine-tuned" in editor.page.text_content("#training-summary") and "40 steps" in editor.page.text_content("#training-summary")
+    assert editor.page.locator("#overlay-note").is_hidden()

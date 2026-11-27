@@ -22,6 +22,8 @@ from sklearn.manifold import TSNE
 
 from backend.dataset import DatasetStore
 from backend.overlay import place_new_points
+from backend.parametric import FINE_TUNE_KEEP_WEIGHT, FINE_TUNE_STEPS, NetworkSettings, ParametricNetwork
+from backend.quality import neighbour_overlap
 from backend.umap_import import umap
 
 UMAP_N_NEIGHBORS_DEFAULT = 15
@@ -64,6 +66,29 @@ class _UmapFit:
         )
 
 
+@dataclass
+class _ParametricFit:
+    """A trained network and the points it was trained on. Points the network
+    has not seen are still placed (one forward pass) and flagged overlaid, until
+    a refit trains on them."""
+    id: int
+    network: ParametricNetwork
+    generation: int
+    metric: str
+    n_components: int
+    min_dist: float
+    requested_neighbors: int
+    n_neighbors: int
+    fitted: Set[Any]
+
+    def answers(self, generation: int, metric: str, n_components: int, min_dist: float, n_neighbors: int, settings: NetworkSettings) -> bool:
+        return (
+            (self.generation, self.metric, self.n_components, self.min_dist) == (generation, metric, n_components, min_dist)
+            and n_neighbors in (self.requested_neighbors, self.n_neighbors)
+            and settings.key == self.network.settings.key
+        )
+
+
 class Projector:
     """Projects the store's current dataset. Raises ValueError for a request
     that can't be satisfied and LookupError for an unknown point id."""
@@ -72,27 +97,70 @@ class Projector:
         self._store = store
         self._lock = threading.Lock()
         self._fit: Optional[_UmapFit] = None
+        self._parametric: Optional[_ParametricFit] = None
         self._fits_made = 0
 
     def project(
         self, method: str, metric: str, n_components: int = 2,
         n_neighbors: Optional[int] = None, min_dist: Optional[float] = None,
         perplexity: Optional[float] = None, learning_rate: Optional[float] = None,
-        refit: bool = False,
+        refit: bool = False, *, network: Optional[NetworkSettings] = None, fine_tune: bool = False,
+        fine_tune_steps: int = FINE_TUNE_STEPS, keep_weight: float = FINE_TUNE_KEEP_WEIGHT,
     ) -> dict:
         """{"method", "params" (the values actually used, after clamping to the
-        dataset size), "n_components", "fit_id", "n_overlaid", "points":
-        [{"id", "x", "y"[, "z"][, "overlaid"]}]}.
+        dataset size), "n_components", "fit_id", "n_overlaid", "knn_overlap" (see
+        quality.py), "points": [{"id", "x", "y"[, "z"][, "overlaid"]}]}.
+
+        "parametric-umap" also returns "training", the latest training run of
+        its network. `network` sets its architecture and training; points added
+        since it was trained are mapped by it (flagged overlaid) and `refit`
+        trains it again on all of them. `fine_tune` instead continues training the
+        same weights on all points for `fine_tune_steps`, a penalty of `keep_weight`
+        holding the points it already placed where they are.
 
         UMAP only: a point has "overlaid" when it was placed into the layout
         rather than part of the fit, n_overlaid counts them, and fit_id
         identifies the layout (it changes when everything was fitted again).
         `refit` fits everything again, folding overlaid points in; t-SNE
         always does, and has no fit_id."""
+        result = self._project(method, metric, n_components, n_neighbors, min_dist, perplexity, learning_rate, refit, network or NetworkSettings(), fine_tune, fine_tune_steps, keep_weight)
+        points = {p["id"]: p for p in self._store.snapshot().data["points"]}
+        rows = [r for r in result["points"] if r["id"] in points]
+        result["knn_overlap"] = round(neighbour_overlap(
+            _vectors([points[r["id"]] for r in rows]), np.array([[r[a] for a in "xyz"[:n_components]] for r in rows]), metric,
+        ), 3)
+        return result
+
+    def _project(self, method, metric, n_components, n_neighbors, min_dist, perplexity, learning_rate, refit, network, fine_tune=False, fine_tune_steps=FINE_TUNE_STEPS, keep_weight=FINE_TUNE_KEEP_WEIGHT) -> dict:
         snapshot = self._store.snapshot()
         points, generation = snapshot.data["points"], snapshot.generation
         if len(points) < 2:
             raise ValueError("need at least 2 points to project")
+
+        if method == "parametric-umap":
+            settings = self._umap_settings(points, generation, metric, n_components, n_neighbors, min_dist)
+            with self._lock:
+                fit = self._parametric_fit(**settings, network=network, refit=refit)
+                if fine_tune and not refit:
+                    self._fine_tune(fit, points, fine_tune_steps, keep_weight)
+                coords = fit.network.transform(_vectors(points))
+            rows = [
+                {"id": p["id"], **_coords_dict(coords[i]), **({} if p["id"] in fit.fitted else {"overlaid": True})}
+                for i, p in enumerate(points)
+            ]
+            return {
+                "method": method,
+                "params": {
+                    "n_neighbors": fit.n_neighbors, "min_dist": fit.min_dist, "hidden": network.hidden_text,
+                    "steps": network.steps, "net_learning_rate": network.learning_rate, "batch_size": network.batch_size,
+                    "fine_tune_steps": fine_tune_steps, "keep_weight": keep_weight,
+                },
+                "n_components": n_components,
+                "fit_id": fit.id,
+                "n_overlaid": sum(1 for row in rows if row.get("overlaid")),
+                "training": fit.network.training,
+                "points": rows,
+            }
 
         if method == "umap":
             settings = self._umap_settings(points, generation, metric, n_components, n_neighbors, min_dist)
@@ -127,11 +195,13 @@ class Projector:
     def project_tokens(
         self, point_id: str, metric: str, n_components: int = 2,
         n_neighbors: Optional[int] = None, min_dist: Optional[float] = None,
+        *, method: str = "umap", network: Optional[NetworkSettings] = None,
     ) -> dict:
         """One point's tokens placed into the UMAP space of the main
         projection; metric, n_neighbors, min_dist and n_components must match
         what that projection used. A sentence that was overlaid has its tokens
-        overlaid too, so they land next to it."""
+        overlaid too, so they land next to it. With method "parametric-umap"
+        the kept network maps them directly (`network` must match its training)."""
         snapshot = self._store.snapshot()
         point = next((p for p in snapshot.data["points"] if str(p["id"]) == point_id), None)
         if point is None:
@@ -144,6 +214,14 @@ class Projector:
 
         points = snapshot.data["points"]
         settings = self._umap_settings(points, snapshot.generation, metric, n_components, n_neighbors, min_dist)
+        if method == "parametric-umap":
+            with self._lock:
+                fit = self._parametric_fit(**settings, network=network or NetworkSettings(), refit=False)
+                coords = fit.network.transform(_vectors(token_vectors))
+            return {
+                "id": point["id"],
+                "tokens": [{"token": t["token"], **_coords_dict(coords[i])} for i, t in enumerate(token_vectors)],
+            }
         with self._lock:
             fit = self._umap_fit(**settings, refit=False)
             if not self._place_unseen(fit, points, metric):
@@ -174,6 +252,40 @@ class Projector:
         if refit or fit is None or not fit.answers(generation, metric, n_components, min_dist, n_neighbors):
             fit = self._fit = self._new_fit(points, generation, metric, n_components, n_neighbors, min_dist)
         return fit
+
+    def _parametric_fit(self, points, generation, metric, n_components, n_neighbors, min_dist, network, refit) -> _ParametricFit:
+        """The kept network if it still answers this request, otherwise a newly
+        trained one. Call with the lock held."""
+        fit = self._parametric
+        if refit or fit is None or not fit.answers(generation, metric, n_components, min_dist, n_neighbors, network):
+            used_neighbors = min(n_neighbors, len(points) - 1)
+            vectors = _vectors(points)
+            reducer = umap.UMAP(n_components=n_components, n_neighbors=used_neighbors, min_dist=min_dist, random_state=42, metric=metric).fit(vectors)
+            self._fits_made += 1
+            self._parametric = fit = _ParametricFit(
+                id=self._fits_made,
+                network=ParametricNetwork(vectors, n_components, network, reducer.graph_, reducer._a, reducer._b),
+                generation=generation, metric=metric, n_components=n_components, min_dist=min_dist,
+                requested_neighbors=n_neighbors, n_neighbors=used_neighbors, fitted={p["id"] for p in points},
+            )
+        return fit
+
+    def _fine_tune(self, fit: _ParametricFit, points: list, steps: int, keep_weight: float) -> None:
+        """Trains the kept network further on all current points, so the ones it
+        has not seen get a place of their own while the placed ones stay put.
+        Call with the lock held."""
+        if all(p["id"] in fit.fitted for p in points):
+            return
+        vectors = _vectors(points)
+        reducer = umap.UMAP(
+            n_components=fit.n_components, n_neighbors=min(fit.requested_neighbors, len(points) - 1), min_dist=fit.min_dist,
+            random_state=42, metric=fit.metric,
+        ).fit(vectors)
+        keep = np.array([i for i, p in enumerate(points) if p["id"] in fit.fitted])
+        fit.network.fine_tune(vectors, reducer.graph_, reducer._a, reducer._b, keep, fit.network.transform(vectors[keep]), steps, keep_weight)
+        self._fits_made += 1
+        fit.id = self._fits_made
+        fit.fitted = {p["id"] for p in points}
 
     def _new_fit(self, points, generation, metric, n_components, n_neighbors, min_dist) -> _UmapFit:
         used_neighbors = min(n_neighbors, len(points) - 1)

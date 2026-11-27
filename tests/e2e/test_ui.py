@@ -352,3 +352,52 @@ def test_a_touchpad_pinch_does_not_zoom_the_page_but_a_mouse_ctrl_wheel_does(ui)
         }"""
     )
     assert result == [True, False]
+
+
+def _use_small_network(ui, hidden="8", steps=60):
+    ui.js(
+        "([h, s]) => { document.getElementById('net-hidden').value = h; document.getElementById('net-steps').value = s;"
+        " }",
+        [hidden, str(steps)],
+    )
+
+
+def test_parametric_umap_trains_the_chosen_network_and_logs_each_trial(ui):
+    ui.load_sample()
+    _use_small_network(ui)
+    ui.page.select_option("#method-select", "parametric-umap")
+    ui.wait_for_status("parametric-umap")
+    ui.settle()
+
+    assert ui.js("!document.getElementById('parametric-params').hidden")
+    assert "60 steps" in ui.page.text_content("#training-summary") and "(8)" in ui.page.text_content("#training-summary")
+    assert "Neighbour retention" in ui.page.inner_text("#projection-quality")
+    assert ui.js("document.querySelectorAll('#loss-curve polyline').length") == 1
+    assert ui.js("document.querySelectorAll('#trial-log li').length") == 2  # the default network trained at page load comes first
+
+    ui.js("document.getElementById('net-hidden').value = '4,4'")
+    ui.page.evaluate("document.getElementById('refit-button').click()")
+    ui.page.wait_for_function("document.querySelectorAll('#trial-log li').length === 3")
+    assert "(4,4)" in ui.page.text_content("#training-summary")
+
+
+def test_the_network_settings_are_only_shown_for_parametric_umap(ui):
+    ui.load_sample()
+    assert ui.js("document.getElementById('parametric-params').hidden")
+    ui.page.select_option("#method-select", "tsne")
+    ui.wait_for_status("tsne")
+    ui.settle()
+    assert ui.js("document.getElementById('parametric-params').hidden && document.getElementById('umap-params').hidden")
+
+
+def test_tokens_action_works_on_parametric_umap(ui):
+    ui.load_sample()
+    _use_small_network(ui)
+    ui.page.select_option("#method-select", "parametric-umap")
+    ui.wait_for_status("parametric-umap")
+    ui.settle()
+    ui.page.mouse.click(*ui.screen_of("de-1"))
+    ui.page.locator(".actions-menu-btn").first.click()
+    line = ui.page.locator(".actions-menu-line", has_text="Tokens")
+    assert "actions-menu-disabled" not in (line.get_attribute("class") or "")
+

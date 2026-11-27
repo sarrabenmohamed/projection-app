@@ -91,6 +91,9 @@ class Ui:
         self.page.route("**/client-js/app.js", expose)
         self.page.goto(self.url)
         self.page.wait_for_function("window.__app && document.getElementById('status').textContent.length > 0")
+        # The app defaults to Parametric UMAP, which trains a network per fit; most tests need the fast UMAP.
+        self.page.select_option("#method-select", "umap")
+        self.settle()
         return self
 
     def load_sample(self):

@@ -10,6 +10,7 @@ import { FloresPanel } from './flores-panel.js';
 import { LangFilter } from './lang-filter.js';
 import { installTooltips } from './help-tips.js';
 import { StatsView } from './stats-view.js';
+import { TrainingReport } from './training-report.js';
 import { installActionsMenuOutsideClickHandler } from './actions-menu.js';
 import { PanelLayout } from './panel-layout.js';
 
@@ -24,7 +25,7 @@ const COLOR_MODE_KEY = 'projection-app-color-mode';
 const COLOR_LANGS_KEY = 'projection-app-color-langs';
 const FISHEYE_KEY = 'projection-app-fisheye';
 const SELECTION_KEY = 'projection-app-selection';
-const TOKENS_NEED_UMAP = 'Tokens are placed into a UMAP layout; t-SNE has no way to add points to one.';
+const TOKENS_NEED_UMAP = 'Tokens are placed into a UMAP layout or mapped by a trained network; t-SNE has no way to add points to one.';
 const EDIT_NEEDS_UMAP = 't-SNE can’t add points to an existing layout, so every point would move. Switch to UMAP to edit, or load a new selection.';
 
 class App {
@@ -38,13 +39,17 @@ class App {
         onSelectTranslations: point => this.onSelectTranslations(point),
         onToggleTokens: point => this.onToggleTokens(point),
         translationsOn: point => this._translationGroups.has(point.groupKey),
-        tokensUnavailable: () => (this._method() === 'umap' ? null : TOKENS_NEED_UMAP),
+        tokensUnavailable: () => (this._method() === 'tsne' ? TOKENS_NEED_UMAP : null),
         onToggleShowSelectedOnly: enabled => this._setShowSelectedOnly(enabled),
         onClearSelection: () => this.clearSelection(),
         onSelectAll: points => this.selectPoints(points),
       }
     );
     this.stats = new StatsView({ containerId: 'stats' });
+    this.trainingReport = new TrainingReport({
+      reportId: 'training-report', summaryId: 'training-summary', curveId: 'loss-curve',
+      logBoxId: 'trial-log-box', logId: 'trial-log', clearId: 'trial-log-clear',
+    });
     this.langFilter = new LangFilter(
       { inputId: 'lang-search', suggestionsId: 'lang-suggestions', chipsId: 'lang-chips' },
       selected => {
@@ -98,6 +103,7 @@ class App {
     // then clobber a value the user typed into another field afterward.
     // Refit is the one explicit trigger for all of them.
     on('refit-button', 'click', () => this._refit());
+    on('finetune-button', 'click', () => this._refresh({ keepState: true, fineTune: true }));
     on('overlay-refit', 'click', () => this._refit());
     on('overlay-fit-view', 'click', () => this.view.fitView());
     on('view3d-toggle', 'change', e => this._setView3D(e.target.checked));
@@ -137,14 +143,16 @@ class App {
     return byId('method-select').value;
   }
 
-  // UMAP and t-SNE take disjoint hyperparameters, so only the selected
-  // method's fields are shown. Editing the loaded dataset needs UMAP's
-  // out-of-sample placement; t-SNE has none, so it would refit and move everything.
+  // t-SNE takes different hyperparameters from the UMAP family, and only
+  // Parametric UMAP has network settings, so only the selected method's
+  // fields are shown. Editing the loaded dataset needs out-of-sample
+  // placement; t-SNE has none, so it would refit and move everything.
   _syncParamVisibility() {
-    const umap = this._method() === 'umap';
-    byId('umap-params').hidden = !umap;
-    byId('tsne-params').hidden = umap;
-    this.floresPanel.setEditBlocked(umap ? null : EDIT_NEEDS_UMAP);
+    const method = this._method();
+    byId('umap-params').hidden = method === 'tsne';
+    byId('parametric-params').hidden = method !== 'parametric-umap';
+    byId('tsne-params').hidden = method !== 'tsne';
+    this.floresPanel.setEditBlocked(method === 'tsne' ? EDIT_NEEDS_UMAP : null);
   }
 
   // The option's own title doubles as an always-visible explanation, since
@@ -158,6 +166,17 @@ class App {
     return {
       n_neighbors: byId('umap-n-neighbors').value,
       min_dist: byId('umap-min-dist').value,
+    };
+  }
+
+  _parametricParams() {
+    return {
+      hidden: byId('net-hidden').value,
+      steps: byId('net-steps').value,
+      net_learning_rate: byId('net-learning-rate').value,
+      batch_size: byId('net-batch-size').value,
+      fine_tune_steps: byId('net-finetune-steps').value,
+      keep_weight: byId('net-keep-weight').value,
     };
   }
 
@@ -353,13 +372,16 @@ class App {
   // language colouring survive for the points still there. Loading a
   // different dataset always starts clean. refit fits UMAP on every point
   // again instead of placing the points added since the last fit into its layout.
-  async _refresh({ keepState = false, refit = false } = {}) {
+  async _refresh({ keepState = false, refit = false, fineTune = false } = {}) {
     const method = byId('method-select').value;
     const metric = byId('metric-select').value;
-    const hyperparams = { ...(method === 'umap' ? this._umapParams() : this._tsneParams()), n_components: this._is3D() ? 3 : 2 };
+    const methodParams = { umap: () => this._umapParams(), tsne: () => this._tsneParams(), 'parametric-umap': () => ({ ...this._umapParams(), ...this._parametricParams() }) };
+    const hyperparams = { ...methodParams[method](), n_components: this._is3D() ? 3 : 2 };
     if (refit) hyperparams.refit = true;
-    this._setStatus(`Running ${method}...`);
-    this._setLoading(true, `Running ${method}...`);
+    if (fineTune) hyperparams.fine_tune = true;
+    const message = method === 'parametric-umap' ? `Running ${method} (training the network can take a while)...` : `Running ${method}...`;
+    this._setStatus(message);
+    this._setLoading(true, message);
 
     let meta, proj;
     try {
@@ -405,7 +427,8 @@ class App {
 
     byId('status').textContent =
       `${meta.points.length} points · ${meta.lang_codes.length} languages · ${meta.model} (${meta.layer} layer, ${meta.pooling}-pooled) · ${proj.method}${proj.n_components === 3 ? ' (3D)' : ''}`;
-    this._renderOverlayNote(meta.points.length);
+    this._renderOverlayNote(meta.points.length, proj.method);
+    this._renderQuality(proj);
     this.floresPanel.setDataset(meta);
     this._reflectParams(proj);
 
@@ -486,13 +509,31 @@ class App {
   // into the inputs so they never silently disagree with the plot.
   _reflectParams(proj) {
     if (!proj.params) return;
-    if (proj.method === 'umap') {
+    if (proj.method !== 'tsne') {
       byId('umap-n-neighbors').value = proj.params.n_neighbors;
       byId('umap-min-dist').value = proj.params.min_dist;
+    }
+    if (proj.method === 'parametric-umap') {
+      byId('net-hidden').value = proj.params.hidden;
+      byId('net-steps').value = proj.params.steps;
+      byId('net-learning-rate').value = proj.params.net_learning_rate;
+      byId('net-batch-size').value = proj.params.batch_size;
+      byId('net-finetune-steps').value = proj.params.fine_tune_steps;
+      byId('net-keep-weight').value = proj.params.keep_weight;
+      this.trainingReport.show(proj);
     } else {
+      this.trainingReport.hide();
+    }
+    if (proj.method === 'tsne') {
       byId('tsne-perplexity').value = proj.params.perplexity;
       byId('tsne-learning-rate').value = proj.params.learning_rate === 'auto' ? '' : proj.params.learning_rate;
     }
+  }
+
+  _renderQuality(proj) {
+    const el = byId('projection-quality');
+    el.hidden = proj.knn_overlap == null;
+    if (!el.hidden) el.textContent = `Neighbour retention (10-NN): ${proj.knn_overlap}`;
   }
 
   // Rebuilds the sidebar's color legend from whatever languages/families are
@@ -515,12 +556,15 @@ class App {
 
   // Tells the user that some points were placed into the existing layout
   // rather than fitted with the rest, and offers the refit that includes them.
-  _renderOverlayNote(total) {
+  _renderOverlayNote(total, method) {
     const overlaid = this._overlaidCount;
     byId('overlay-note').hidden = overlaid === 0;
     if (overlaid === 0) return;
-    let text = `${overlaid} of ${total} points were placed into the existing layout instead of refitting it; nothing already plotted moved.`;
-    if (overlaid > total - overlaid) text += ' Most points are overlaid; a refit gives a more faithful layout.';
+    const network = method === 'parametric-umap';
+    let text = network
+      ? `${overlaid} of ${total} points were mapped by the trained network without training on them; nothing already plotted moved. Fine-tune learns them while holding the old points in place.`
+      : `${overlaid} of ${total} points were placed into the existing layout instead of refitting it; nothing already plotted moved.`;
+    if (overlaid > total - overlaid) text += network ? ' Most points are new to the network; fine-tune or refit gives a more faithful layout.' : ' Most points are overlaid; a refit gives a more faithful layout.';
     byId('overlay-note-text').textContent = text;
   }
 
@@ -731,7 +775,12 @@ class App {
     this._setLoading(true, 'Computing token projection...');
     let proj;
     try {
-      proj = await this.backend.fetchTokenProjection(point.id, metric, { ...this._umapParams(), n_components: this._is3D() ? 3 : 2 });
+      const network = this._method() === 'parametric-umap';
+      proj = await this.backend.fetchTokenProjection(point.id, metric, {
+        ...this._umapParams(),
+        ...(network ? { ...this._parametricParams(), method: 'parametric-umap' } : {}),
+        n_components: this._is3D() ? 3 : 2,
+      });
     } catch (err) {
       this._setLoading(false);
       this._setStatus(err.message, true);

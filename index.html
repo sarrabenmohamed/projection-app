@@ -74,7 +74,8 @@
       </div>
       <label for="method-select">Projection method:</label>
       <button type="button" id="projection-caveats-toggle" title="What this plot can't tell you">?</button>
-      <select id="method-select" data-tip="Projection algorithm. UMAP is usually much faster; both mainly preserve local neighborhoods.">
+      <select id="method-select" data-tip="Projection algorithm. UMAP is usually much faster; all mainly preserve local neighborhoods. Parametric UMAP trains a neural network that maps any vector to a position, so new points and tokens are placed without moving anything.">
+        <option value="parametric-umap" selected>Parametric UMAP</option>
         <option value="umap">UMAP</option>
         <option value="tsne">t-SNE</option>
       </select>
@@ -93,6 +94,7 @@
         <option value="manhattan" title="Sum of per-dimension differences, less dominated by a few large dimensions than euclidean.">manhattan</option>
       </select>
       <div id="metric-description" class="param-hint"></div>
+      <div id="projection-quality" class="param-hint" hidden data-tip="Neighbour retention: the average share of each point's 10 nearest neighbours in the embedding space that are still among its 10 nearest in the plot (1 = all kept). Use it to compare methods and settings."></div>
       <details id="projection-params">
         <summary data-tip="Hyperparameters of the selected projection method">Method parameters</summary>
         <div id="umap-params" class="param-row">
@@ -104,6 +106,48 @@
             <label for="umap-min-dist" data-tip="min_dist — how tightly UMAP may pack points together. 0 = tightest clumps, higher = more spread out (0–1).">min_dist:</label>
             <input data-tip="min_dist — how tightly UMAP may pack points together. 0 = tightest clumps, higher = more spread out (0–1)." type="number" id="umap-min-dist" min="0" max="1" step="0.05" value="0.1">
           </div>
+        </div>
+        <div id="parametric-params" hidden>
+          <div class="param-row">
+          <div class="param-field">
+            <label for="net-hidden" data-tip="Widths of the network's hidden layers, comma-separated, e.g. 256,256 or 1024,1024,1024. Leave empty for a linear map. Training again is needed after a change (Refit).">hidden layers:</label>
+            <input data-tip="Widths of the network's hidden layers, comma-separated, e.g. 256,256 or 1024,1024,1024. Leave empty for a linear map. Training again is needed after a change (Refit)." id="net-hidden" type="text" value="256,256" placeholder="256,256" autocomplete="off">
+          </div>
+          <div class="param-field">
+            <label for="net-steps" data-tip="Training steps (each uses one batch of edges). More steps fit the layout more closely but take longer; in tests they stopped helping after a few thousand.">steps:</label>
+            <input data-tip="Training steps (each uses one batch of edges). More steps fit the layout more closely but take longer; in tests they stopped helping after a few thousand." id="net-steps" type="number" min="1" max="100000" step="100" value="4000" autocomplete="off">
+          </div>
+          </div>
+          <div class="param-row">
+          <div class="param-field">
+            <label for="net-learning-rate" data-tip="Step size of the optimizer (AdamW). Too high and the loss jumps around, too low and it barely moves in the given steps.">learning rate:</label>
+            <input data-tip="Step size of the optimizer (AdamW). Too high and the loss jumps around, too low and it barely moves in the given steps." id="net-learning-rate" type="number" min="0.00001" max="1" step="0.0001" value="0.001" autocomplete="off">
+          </div>
+          <div class="param-field">
+            <label for="net-batch-size" data-tip="Edges of the neighbour graph per training step (16–16384). Larger batches give steadier gradients and cost more time per step.">batch size:</label>
+            <input data-tip="Edges of the neighbour graph per training step (16–16384). Larger batches give steadier gradients and cost more time per step." id="net-batch-size" type="number" min="16" max="16384" step="64" value="512" autocomplete="off">
+          </div>
+          </div>
+          <div class="param-row">
+          <div class="param-field">
+            <label for="net-finetune-steps" data-tip="Training steps of one Fine-tune run, on the old and the new points together.">fine-tune steps:</label>
+            <input data-tip="Training steps of one Fine-tune run, on the old and the new points together." id="net-finetune-steps" type="number" min="1" max="100000" step="100" value="1500">
+          </div>
+          <div class="param-field">
+            <label for="net-keep-weight" data-tip="How strongly Fine-tune pulls points that were already placed back to where they are (0 = free to move). Higher keeps the old layout steadier but gives the new points less room.">keep weight:</label>
+            <input data-tip="How strongly Fine-tune pulls points that were already placed back to where they are (0 = free to move). Higher keeps the old layout steadier but gives the new points less room." id="net-keep-weight" type="number" min="0" max="1000" step="0.1" value="1">
+          </div>
+          </div>
+          <button type="button" id="finetune-button" data-tip="Continues training the same network on all points, including the ones it has not seen, while the points already placed are held in place.">Fine-tune on new points</button>
+          <div id="training-report" class="param-hint" hidden>
+            <div id="training-summary"></div>
+            <svg id="loss-curve" viewBox="0 0 200 40" preserveAspectRatio="none" role="img" aria-label="Training loss"></svg>
+          </div>
+          <details id="trial-log-box" hidden>
+            <summary data-tip="Every network trained or fine-tuned in this session, to compare settings">Trials</summary>
+            <ol id="trial-log"></ol>
+            <button type="button" id="trial-log-clear">Clear</button>
+          </details>
         </div>
         <div id="tsne-params" hidden>
           <div class="param-row">

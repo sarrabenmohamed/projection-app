@@ -107,7 +107,24 @@ feature (translations, tokens) has something to show.
 - **Method / metric** — switch UMAP ↔ t-SNE and cosine/euclidean/manhattan;
   only the selected method's parameters are shown (UMAP: neighbors,
   min_dist; t-SNE: perplexity, learning_rate). **Refit** re-runs with the
-  edited values (and, after an edit, fits all points together).
+  edited values (and, after an edit, fits all points together). The line
+  under the metric shows the *neighbour retention* (share of each point's
+  10 nearest neighbours kept in the plot) to compare methods and settings.
+- **Parametric UMAP** — trains a small PyTorch network on UMAP's neighbour
+  graph, so any vector (a new language, a sentence's tokens) is placed by a
+  forward pass and nothing already plotted moves. Its parameters are the
+  hidden layer widths (e.g. `256,256`; empty = a linear map), training steps,
+  learning rate and batch size; **Refit** trains again after you change them.
+  The loss curve and every trial of the session (with its neighbour retention)
+  are listed under the parameters. It is the default method. New points are
+  first only *mapped* by the network, never trained on, until you press
+  **Fine-tune on new points**: that continues training the same weights on all
+  points for a few seconds while a keep weight holds the old ones in place
+  (**Refit** instead trains from scratch and moves everything). In our
+  measurements the plain mapping keeps far less of a new language's
+  neighbourhood (about 0.04–0.10) than fine-tuning (about 0.24–0.30) or UMAP's
+  anchored placement (about 0.24–0.31, instant), and no network size or training
+  length changed that.
 - **Label on hover** — choose what the tooltip shows (text/ID/language/
   language family).
 - **Fisheye lens** — check the box and a blue disk with a visible outline

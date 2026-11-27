@@ -15,10 +15,12 @@ Endpoints:
                                   what is new and keeps the layout, so the new points are placed into it (see /project).
     GET  /dataset/info            whether anything is loaded, and where it came from (never 404s).
     GET  /points                  point metadata only, no vectors (includes each point's language family).
-    GET  /project                 2D (or 3D, ?n_components=3) coords for all points (?method=umap|tsne&metric=&n_neighbors=&min_dist=&perplexity=&learning_rate=).
+    GET  /project                 2D (or 3D, ?n_components=3) coords for all points (?method=umap|tsne|parametric-umap&metric=&n_neighbors=&min_dist=&perplexity=&learning_rate=).
                                   UMAP keeps its fit between edits: points added since are placed into it ("overlaid": true);
-                                  ?refit=true fits everything again.
-    GET  /project/tokens/{id}     coords for one point's tokens, in the same UMAP space (?metric=/n_neighbors=/min_dist=/n_components= must match).
+                                  ?refit=true fits everything again. parametric-umap trains a network (?hidden=256,256&steps=&net_learning_rate=
+                                  &batch_size=) and returns "training"; points added later are mapped by it, ?refit=true trains again.
+    GET  /project/tokens/{id}     coords for one point's tokens, in the same UMAP space (?metric=/n_neighbors=/min_dist=/n_components= must match;
+                                  ?method=parametric-umap maps them with the kept network, and the network settings must match too).
     POST /stats                   aggregate cosine/alignment statistics for a set of selected point ids.
 """
 
@@ -28,7 +30,7 @@ import logging
 from pathlib import Path
 from typing import List, Literal, Optional, Union
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -40,6 +42,7 @@ from backend.dataset import DatasetChangedError, DatasetStore, NoDatasetError, v
 from backend.dataset_formats import parse_dataset_text
 from backend.flores import FloresLoader, LoadedFlores
 from backend.languages import point_family
+from backend.parametric import FINE_TUNE_KEEP_WEIGHT, FINE_TUNE_STEPS, NetworkSettings
 from backend.projection import Projector
 
 ROOT = Path(__file__).parent
@@ -173,9 +176,22 @@ def get_points() -> dict:
     }
 
 
+def network_settings(
+    hidden: Optional[str] = Query(default=None, max_length=64),
+    steps: Optional[int] = Query(default=None, ge=1, le=100000),
+    net_learning_rate: Optional[float] = Query(default=None, gt=0, le=1),
+    batch_size: Optional[int] = Query(default=None, ge=16, le=16384),
+) -> NetworkSettings:
+    """Parametric UMAP's network, from the query string."""
+    try:
+        return NetworkSettings.parse(hidden, steps, net_learning_rate, batch_size)
+    except ValueError as e:
+        raise _bad_request(e) from e
+
+
 @app.get("/project")
 def project(
-    method: Literal["umap", "tsne"] = "umap",
+    method: Literal["umap", "tsne", "parametric-umap"] = "umap",
     metric: Metric = "euclidean",
     n_neighbors: Optional[int] = Query(default=None, ge=1, le=200),
     min_dist: Optional[float] = Query(default=None, ge=0.0, le=1.0),
@@ -183,9 +199,16 @@ def project(
     learning_rate: Optional[float] = Query(default=None, gt=0),
     n_components: int = Query(default=2, ge=2, le=3),
     refit: bool = False,
+    network: NetworkSettings = Depends(network_settings),
+    fine_tune: bool = False,
+    fine_tune_steps: int = Query(default=FINE_TUNE_STEPS, ge=1, le=100000),
+    keep_weight: float = Query(default=FINE_TUNE_KEEP_WEIGHT, ge=0, le=1000),
 ) -> dict:
     try:
-        return projector.project(method, metric, n_components, n_neighbors, min_dist, perplexity, learning_rate, refit)
+        return projector.project(
+            method, metric, n_components, n_neighbors, min_dist, perplexity, learning_rate, refit, network=network,
+            fine_tune=fine_tune, fine_tune_steps=fine_tune_steps, keep_weight=keep_weight,
+        )
     except ValueError as e:
         raise _bad_request(e) from e
 
@@ -197,9 +220,11 @@ def project_tokens(
     n_neighbors: Optional[int] = Query(default=None, ge=1, le=200),
     min_dist: Optional[float] = Query(default=None, ge=0.0, le=1.0),
     n_components: int = Query(default=2, ge=2, le=3),
+    method: Literal["umap", "parametric-umap"] = "umap",
+    network: NetworkSettings = Depends(network_settings),
 ) -> dict:
     try:
-        return projector.project_tokens(point_id, metric, n_components, n_neighbors, min_dist)
+        return projector.project_tokens(point_id, metric, n_components, n_neighbors, min_dist, method=method, network=network)
     except NoDatasetError:
         raise
     except LookupError as e:
