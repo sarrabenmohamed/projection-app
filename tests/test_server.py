@@ -530,7 +530,7 @@ def test_flores_endpoint_500_and_keeps_dataset_when_build_fails(client, tmp_path
 def test_server_serves_the_frontend(client):
     index = client.get("/")
     assert index.status_code == 200
-    assert "Embedding Projection" in index.text
+    assert "Paralign" in index.text
     assert client.get("/client-js/app.js").status_code == 200
     assert client.get("/css/style.css").status_code == 200
     assert client.get("/examples/sample_embeddings.json").status_code == 200
