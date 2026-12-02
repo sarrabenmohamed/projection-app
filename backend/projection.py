@@ -41,6 +41,11 @@ def _vectors(items: list) -> np.ndarray:
     return np.array([item["vector"] for item in items], dtype=np.float32)
 
 
+def _umap_init(n_points: int, n_components: int) -> str:
+    """UMAP's spectral initialisation needs more points than components + 1."""
+    return "spectral" if n_points > n_components + 1 else "random"
+
+
 @dataclass
 class _UmapFit:
     """One UMAP fit and the layout it produced. `positions` also holds the
@@ -181,8 +186,12 @@ class Projector:
         n = len(points)
         perp = max(1, min(perplexity or TSNE_PERPLEXITY_DEFAULT, n - 1))
         lr = TSNE_LEARNING_RATE_DEFAULT if learning_rate is None else learning_rate
-        tsne = TSNE(n_components=n_components, perplexity=perp, learning_rate=lr, random_state=42, init="pca", metric=metric)
-        coords = tsne.fit_transform(_vectors(points))
+        vectors = _vectors(points)
+        if not np.ptp(vectors, axis=0).any():
+            # scikit-learn's PCA initialisation divides by zero here and its t-SNE then segfaults the whole process
+            raise ValueError("all vectors are identical, so there is nothing to lay out")
+        tsne = TSNE(n_components=n_components, perplexity=perp, learning_rate=lr, random_state=42, init="pca" if vectors.shape[1] >= n_components else "random", metric=metric)
+        coords = tsne.fit_transform(vectors)
         return {
             "method": method,
             "params": {"perplexity": perp, "learning_rate": lr},
@@ -260,7 +269,7 @@ class Projector:
         if refit or fit is None or not fit.answers(generation, metric, n_components, min_dist, n_neighbors, network):
             used_neighbors = min(n_neighbors, len(points) - 1)
             vectors = _vectors(points)
-            reducer = umap.UMAP(n_components=n_components, n_neighbors=used_neighbors, min_dist=min_dist, random_state=42, metric=metric).fit(vectors)
+            reducer = umap.UMAP(n_components=n_components, n_neighbors=used_neighbors, min_dist=min_dist, random_state=42, metric=metric, init=_umap_init(len(points), n_components)).fit(vectors)
             self._fits_made += 1
             self._parametric = fit = _ParametricFit(
                 id=self._fits_made,
@@ -279,7 +288,7 @@ class Projector:
         vectors = _vectors(points)
         reducer = umap.UMAP(
             n_components=fit.n_components, n_neighbors=min(fit.requested_neighbors, len(points) - 1), min_dist=fit.min_dist,
-            random_state=42, metric=fit.metric,
+            random_state=42, metric=fit.metric, init=_umap_init(len(points), fit.n_components),
         ).fit(vectors)
         keep = np.array([i for i, p in enumerate(points) if p["id"] in fit.fitted])
         fit.network.fine_tune(vectors, reducer.graph_, reducer._a, reducer._b, keep, fit.network.transform(vectors[keep]), steps, keep_weight)
@@ -291,7 +300,7 @@ class Projector:
         used_neighbors = min(n_neighbors, len(points) - 1)
         reducer = umap.UMAP(
             n_components=n_components, n_neighbors=used_neighbors, min_dist=min_dist,
-            random_state=42, metric=metric,
+            random_state=42, metric=metric, init=_umap_init(len(points), n_components),
         ).fit(_vectors(points))
         self._fits_made += 1
         return _UmapFit(

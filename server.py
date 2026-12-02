@@ -1,5 +1,5 @@
 """
-FastAPI backend for projection-app: holds one embeddings dataset in memory
+FastAPI backend for Paralign: holds one embeddings dataset in memory
 and serves 2D/3D UMAP/t-SNE projections of it on demand. Run alongside the
 static frontend: uvicorn server:app --port 8500
 
@@ -213,7 +213,7 @@ def project(
         raise _bad_request(e) from e
 
 
-@app.get("/project/tokens/{point_id}")
+@app.get("/project/tokens/{point_id:path}")
 def project_tokens(
     point_id: str,
     metric: Metric = "euclidean",

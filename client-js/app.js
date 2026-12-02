@@ -1,4 +1,4 @@
-// Embedding Projection — app orchestrator. Owns selection state and wires
+// Paralign — app orchestrator. Owns selection state and wires
 // together the projection view, backend client, data table, and language
 // filter; each of those owns its own domain and App never reaches past
 // their interfaces.
@@ -413,6 +413,8 @@ class App {
     const keep = keepState && meta.points.some(p => previousIds.has(p.id));
     const sameLayout = keep && proj.fit_id != null && proj.fit_id === this._fitId;
     let droppedPins = false;
+    // The statistics are centred on the dataset's mean, so the same pins give other numbers once points came or went.
+    const datasetChanged = meta.points.length !== previousIds.size || meta.points.some(p => !previousIds.has(p.id));
 
     if (keep) {
       droppedPins = this._dropVanishedPins(new Set(meta.points.map(p => p.id)));
@@ -440,7 +442,7 @@ class App {
       this.view.setLangFilter(this.langFilter.getSelected());
       this.view.setShowPinnedOnly(this.table.isShowSelectedOnly());
       this._syncPins();
-      if (droppedPins) this._refreshStats();
+      if (droppedPins || (datasetChanged && this._selection.length)) this._refreshStats();
       this._followTranslations();
     } else {
       this.langFilter.setLangs(meta.lang_codes);
@@ -674,7 +676,10 @@ class App {
   }
 
   _addPin(point) {
-    this._pinColors.set(point.id, PIN_PALETTE[this._selection.length % PIN_PALETTE.length]);
+    // The first colour no pin uses, so unpinning from the middle never makes two pins look alike.
+    const inUse = new Set(this._selection.map(id => this._pinColors.get(id)));
+    const free = PIN_PALETTE.find(colour => !inUse.has(colour));
+    this._pinColors.set(point.id, free ?? PIN_PALETTE[this._selection.length % PIN_PALETTE.length]);
     this._selection.push(point.id);
     this._detailState.set(point.id, { tokens: false, tokenPoints: [] });
   }
